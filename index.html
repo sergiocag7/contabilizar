@@ -23,6 +23,7 @@
       <button class="month-label" id="monthLabel" title="Volver al mes actual"></button>
       <button class="icon-btn" id="nextMonth" aria-label="Mes siguiente">›</button>
     </div>
+    <button class="btn" id="syncBtn" hidden>☁️</button>
     <button class="btn" id="installBtn" hidden>📲 Instalar</button>
     <button class="btn primary" id="addBtn">+ Añadir gasto</button>
   </header>
@@ -30,9 +31,11 @@
   <nav class="tabs" id="tabs">
     <button data-view="resumen" class="active">📊 Resumen</button>
     <button data-view="movimientos">🧾 Movimientos</button>
+    <button data-view="fijos">📅 Fijos</button>
     <button data-view="suscripciones">🔁 Suscripciones</button>
     <button data-view="presupuestos">🎯 Presupuestos</button>
     <button data-view="metas">🐷 Ahorro</button>
+    <button data-view="deudas">🤝 Deudas</button>
     <button data-view="ajustes">⚙️ Ajustes</button>
   </nav>
 
@@ -65,6 +68,17 @@
       <div class="chips" id="catChips"></div>
       <label>Nota <input name="note" placeholder="¿En qué?" maxlength="120" list="noteSuggestions"></label>
       <datalist id="noteSuggestions"></datalist>
+      <div id="sharedWrap">
+        <label class="check"><input type="checkbox" name="shared"> 🤝 Gasto compartido (pagué yo y otros me deben su parte)</label>
+        <div id="sharedBox" class="shared-box" hidden>
+          <label>¿Con quién? <input name="people" placeholder="Ana, Luis" list="peopleList" autocomplete="off"></label>
+          <div class="row2">
+            <label>Mi parte <input name="share" inputmode="decimal" placeholder="0,00"></label>
+            <p class="hint" id="shareHint" style="align-self:end;padding-bottom:10px"></p>
+          </div>
+        </div>
+      </div>
+      <datalist id="peopleList"></datalist>
       <div class="actions">
         <button type="button" class="btn danger ghost" id="movDelete" hidden>Eliminar</button>
         <span class="spacer"></span>
@@ -136,6 +150,80 @@
     </form>
   </dialog>
 
+  <!-- Fijo -->
+  <dialog id="recDialog">
+    <form method="dialog" id="recForm" class="form">
+      <h2 id="recTitle">Nuevo gasto o ingreso fijo</h2>
+      <div class="seg" id="recType">
+        <button type="button" data-type="gasto" class="active">Gasto</button>
+        <button type="button" data-type="ingreso">Ingreso</button>
+      </div>
+      <label>Nombre <input name="name" required maxlength="60" placeholder="Ej. Alquiler, Nómina, Luz"></label>
+      <div class="row2">
+        <label>Importe <input name="amount" inputmode="decimal" required placeholder="0,00"></label>
+        <label>Frecuencia
+          <select name="cycle">
+            <option value="semanal">Semanal</option>
+            <option value="mensual" selected>Mensual</option>
+            <option value="trimestral">Trimestral</option>
+            <option value="semestral">Semestral</option>
+            <option value="anual">Anual</option>
+          </select>
+        </label>
+      </div>
+      <div class="row2">
+        <label>Próxima fecha <input type="date" name="next" required></label>
+        <label>Categoría <select name="cat"></select></label>
+      </div>
+      <label>Método
+        <select name="method">
+          <option>Transferencia</option><option>Domiciliación</option><option>Tarjeta</option><option>Efectivo</option><option>Otro</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="variable"> El importe cambia cada vez (como la luz): pregúntame cuánto ha sido cuando llegue la fecha</label>
+      <label class="check"><input type="checkbox" name="active" checked> Activo</label>
+      <p class="hint">Si no es variable, se anota solo en tus movimientos cada vez que llegue la fecha (si la fecha es hoy o ya pasó, se anota al guardar).</p>
+      <div class="actions">
+        <button type="button" class="btn danger ghost" id="recDelete" hidden>Eliminar</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn ghost" data-close>Cancelar</button>
+        <button type="submit" class="btn primary">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Deuda -->
+  <dialog id="debtDialog">
+    <form method="dialog" id="debtForm" class="form">
+      <h2 id="debtTitle">Nueva deuda</h2>
+      <div class="seg" id="debtDir">
+        <button type="button" data-dir="meDeben" class="active">Me deben</button>
+        <button type="button" data-dir="debo">Debo yo</button>
+      </div>
+      <div class="row2">
+        <label>Persona <input name="person" required maxlength="40" list="debtPeople" autocomplete="off" placeholder="Nombre"></label>
+        <label>Importe <input name="amount" inputmode="decimal" required placeholder="0,00"></label>
+      </div>
+      <datalist id="debtPeople"></datalist>
+      <div class="row2">
+        <label>Concepto <input name="note" maxlength="80" placeholder="Ej. Entradas del concierto"></label>
+        <label>Fecha <input type="date" name="date" required></label>
+      </div>
+      <div id="debtAsExpense" hidden>
+        <label class="check"><input type="checkbox" name="asExpense"> Anotar también como gasto mío (me pagó algo a mí)</label>
+        <label id="debtCatWrap" hidden>Categoría del gasto <select name="cat"></select></label>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn danger ghost" id="debtDelete" hidden>Eliminar</button>
+        <button type="button" class="btn ghost" id="debtSettle" hidden>✔ Saldar</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn ghost" data-close>Cancelar</button>
+        <button type="submit" class="btn primary">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -31,26 +31,57 @@ const DEFAULT_CATS = [
 const CYCLES = { semanal: 'Semanal', mensual: 'Mensual', trimestral: 'Trimestral', semestral: 'Semestral', anual: 'Anual' };
 const CYCLE_MONTHS = { mensual: 1, trimestral: 3, semestral: 6, anual: 12 };
 
+/* Colecciones de registros con id. Cada registro lleva `u` (última modificación, ms)
+   y los borrados quedan en `deleted` para poder combinar datos entre dispositivos. */
+const COLLS = ['movs', 'subs', 'goals', 'cats', 'recs', 'debts'];
+const SECTIONS = ['budgets', 'settings'];
+
 function defaultState() {
   return {
-    version: 1,
-    movs: [], subs: [], goals: [],
+    version: 2,
+    movs: [], subs: [], goals: [], recs: [], debts: [],
     budgets: { total: 0, cats: {} },
     cats: DEFAULT_CATS.map(c => ({ ...c })),
     settings: { currency: 'EUR', theme: 'auto' },
+    deleted: {}, stamps: {},
   };
 }
+function normalize(d) {
+  const base = defaultState();
+  if (!d || typeof d !== 'object') return base;
+  const out = { ...base, ...d, budgets: { ...base.budgets, ...(d.budgets || {}) }, settings: { ...base.settings, ...(d.settings || {}) } };
+  for (const c of COLLS) if (!Array.isArray(out[c])) out[c] = base[c];
+  out.deleted = { ...(d.deleted || {}) }; out.stamps = { ...(d.stamps || {}) };
+  out.budgets.cats ||= {};
+  return out;
+}
 function load() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return defaultState();
-    const d = JSON.parse(raw);
-    const base = defaultState();
-    return { ...base, ...d, budgets: { ...base.budgets, ...(d.budgets || {}) }, settings: { ...base.settings, ...(d.settings || {}) } };
-  } catch { return defaultState(); }
+  try { return normalize(JSON.parse(localStorage.getItem(KEY))); } catch { return defaultState(); }
+}
+function snapshot(st) {
+  const m = {};
+  for (const c of COLLS) for (const r of st[c]) { const { u, ...rest } = r; m[c + ':' + r.id] = JSON.stringify(rest); }
+  for (const s of SECTIONS) m['#' + s] = JSON.stringify(st[s]);
+  return m;
 }
 let S = load();
-const save = () => localStorage.setItem(KEY, JSON.stringify(S));
+let lastSnap = snapshot(S);
+const persist = () => localStorage.setItem(KEY, JSON.stringify(S));
+/* Guarda y marca automáticamente qué ha cambiado desde el último guardado */
+function save() {
+  const now = Date.now(), snap = {};
+  for (const c of COLLS) for (const r of S[c]) {
+    const { u, ...rest } = r, k = c + ':' + r.id, j = JSON.stringify(rest);
+    snap[k] = j;
+    if (lastSnap[k] !== j) r.u = now;
+    if (k in S.deleted) delete S.deleted[k];
+  }
+  for (const s of SECTIONS) { const k = '#' + s; snap[k] = JSON.stringify(S[s]); if (lastSnap[k] !== snap[k]) S.stamps[s] = now; }
+  for (const k in lastSnap) if (!(k in snap)) S.deleted[k] = now;
+  lastSnap = snap;
+  persist();
+  if (typeof scheduleSync === 'function') scheduleSync();
+}
 
 /* ---------- Fechas ---------- */
 const pad = n => String(n).padStart(2, '0');
@@ -103,7 +134,9 @@ function parseAmount(s) {
   const v = parseFloat(s);
   return isFinite(v) ? Math.round(v * 100) / 100 : NaN;
 }
-const sum = arr => arr.reduce((a, m) => a + m.amount, 0);
+/* Importe que cuenta como gasto propio (en un gasto compartido, solo tu parte) */
+const mine = m => m.share ?? m.amount;
+const sum = arr => arr.reduce((a, m) => a + mine(m), 0);
 const fmtInput = v => (v || v === 0) ? String(v).replace('.', ',') : '';
 
 /* ---------- Helpers de datos ---------- */
@@ -118,22 +151,41 @@ function monthlyEq(s) {
 }
 const yearlyEq = s => monthlyEq(s) * 12;
 
-/* Registra automáticamente los cobros de suscripciones vencidos */
+/* Añade un movimiento generado automáticamente. El id es fijo (origen + fecha) para que
+   dos dispositivos no lo dupliquen y para que no reaparezca si lo borraste. */
+function addAutoMov(id, data) {
+  if (S.movs.some(m => m.id === id) || S.deleted['movs:' + id]) return false;
+  S.movs.push({ id, ...data });
+  return true;
+}
+/* Registra automáticamente los cobros de suscripciones y los fijos vencidos */
 function processSubs() {
-  const t = today(); let n = 0;
+  const t = today(); let n = 0, f = 0;
   for (const s of S.subs) {
     if (!s.active) continue;
     let guard = 0;
     while (s.next <= t && guard++ < 520) {
-      if (s.autoLog) {
-        S.movs.push({ id: uid(), type: 'gasto', amount: s.amount, cat: s.cat, date: s.next, note: s.name, method: s.method || 'Tarjeta', subId: s.id });
-        n++;
-      }
+      if (s.autoLog && addAutoMov(`sub-${s.id}-${s.next}`, { type: 'gasto', amount: s.amount, cat: s.cat, date: s.next, note: s.name, method: s.method || 'Tarjeta', subId: s.id })) n++;
       s.next = addCycle(s.next, s.cycle, s.anchor);
+    }
+  }
+  for (const r of S.recs) {
+    if (!r.active || r.variable) continue; // los variables esperan a que confirmes el importe
+    let guard = 0;
+    while (r.next <= t && guard++ < 520) {
+      if (addAutoMov(`rec-${r.id}-${r.next}`, { type: r.type, amount: r.amount, cat: r.cat, date: r.next, note: r.name, method: r.method || 'Transferencia', recId: r.id })) f++;
+      r.next = addCycle(r.next, r.cycle, r.anchor);
     }
   }
   save();
   if (n) toast(`🔁 ${n} cobro${n > 1 ? 's' : ''} de suscripciones registrado${n > 1 ? 's' : ''} automáticamente`);
+  if (f) setTimeout(() => toast(`📅 ${f} movimiento${f > 1 ? 's' : ''} fijo${f > 1 ? 's' : ''} registrado${f > 1 ? 's' : ''} automáticamente`), n ? 3400 : 0);
+}
+const pendingRecs = () => S.recs.filter(r => r.active && r.variable && r.next <= today()).sort((a, b) => a.next.localeCompare(b.next));
+function confirmRec(r, amount) {
+  addAutoMov(`rec-${r.id}-${r.next}`, { type: r.type, amount, cat: r.cat, date: r.next, note: r.name, method: r.method || 'Transferencia', recId: r.id });
+  r.last = amount;
+  r.next = addCycle(r.next, r.cycle, r.anchor);
 }
 
 /* ---------- UI state ---------- */
@@ -147,9 +199,24 @@ function applyTheme() {
 
 /* ---------- Toast & tooltip ---------- */
 let toastT;
-function toast(msg) {
-  const el = $('#toast'); el.textContent = msg; el.classList.add('show');
-  clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), 3200);
+function toast(msg, action) {
+  const el = $('#toast');
+  el.innerHTML = `<span>${esc(msg)}</span>`;
+  el.classList.toggle('has-action', !!action);
+  if (action) {
+    const b = document.createElement('button');
+    b.textContent = action.label;
+    b.onclick = () => { el.classList.remove('show'); clearTimeout(toastT); action.fn(); };
+    el.appendChild(b);
+  }
+  el.classList.add('show');
+  clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), action ? 7000 : 3200);
+}
+/* Ejecuta un cambio y ofrece "Deshacer" durante unos segundos */
+function undoable(msg, fn) {
+  const before = JSON.stringify(S);
+  fn(); save(); render();
+  toast(msg, { label: 'Deshacer', fn: () => { S = normalize(JSON.parse(before)); save(); fmtCache = null; applyTheme(); render(); toast('↩ Deshecho'); } });
 }
 const tip = $('#tip');
 document.addEventListener('pointermove', e => {
@@ -211,11 +278,12 @@ function barChart(el, data, { height = 190, labelEvery = 1, avg = null, maxBar =
 /* ==========================================================
    VISTAS
    ========================================================== */
-const views = { resumen: renderResumen, movimientos: renderMovs, suscripciones: renderSubs, presupuestos: renderBudgets, metas: renderGoals, ajustes: renderSettings };
+const views = { resumen: renderResumen, movimientos: renderMovs, fijos: renderRecs, suscripciones: renderSubs, presupuestos: renderBudgets, metas: renderGoals, deudas: renderDebts, ajustes: renderSettings };
+const NO_MONTH = ['fijos', 'suscripciones', 'metas', 'deudas', 'ajustes'];
 
 function render() {
   $('#monthLabel').textContent = monthName(UI.month);
-  $('#monthNav').style.visibility = ['suscripciones', 'metas', 'ajustes'].includes(UI.view) ? 'hidden' : 'visible';
+  $('#monthNav').style.visibility = NO_MONTH.includes(UI.view) ? 'hidden' : 'visible';
   $$('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === UI.view));
   views[UI.view]();
 }
@@ -233,9 +301,11 @@ function monthStats(mk) {
   let projection = null;
   if (isCur) {
     const subsPending = S.subs.filter(s => s.active && s.next > t && s.next.startsWith(mk))
-      .reduce((a, s) => a + s.amount, 0);
+      .reduce((a, s) => a + s.amount, 0)
+      + S.recs.filter(r => r.active && r.type === 'gasto' && (r.next.startsWith(mk) && (r.next > t || r.variable)))
+        .reduce((a, r) => a + (r.variable ? (r.last || r.amount) : r.amount), 0);
     const from = (() => { const d = parse(t); d.setDate(d.getDate() - 30); return iso(d); })();
-    const recent = S.movs.filter(x => x.type === 'gasto' && !x.subId && x.date > from && x.date <= t);
+    const recent = S.movs.filter(x => x.type === 'gasto' && !x.subId && !x.recId && x.date > from && x.date <= t);
     const firstDate = S.movs.reduce((a, x) => x.date < a ? x.date : a, t);
     const histDays = Math.min(30, daysBetween(firstDate, t) + 1);
     let rate;
@@ -244,7 +314,7 @@ function monthStats(mk) {
       const limit = sorted[Math.floor(sorted.length / 2)] * 5;
       rate = sum(recent.filter(x => x.amount <= limit)) / histDays;
     } else {
-      rate = sum(g.filter(x => !x.subId)) / elapsed;
+      rate = sum(g.filter(x => !x.subId && !x.recId)) / elapsed;
     }
     projection = spent + rate * (days - elapsed) + subsPending;
   }
@@ -282,6 +352,12 @@ function renderResumen() {
       if (k >= 0 && k <= 7) alerts.push({ cls: 'crit', ico: '⏳', html: `La prueba de <b>${esc(s.name)}</b> termina ${relDays(k)}. ¿Quieres cancelarla?` });
     }
   }
+  for (const r of S.recs.filter(r => r.active && !r.variable)) {
+    const n = daysBetween(t, r.next);
+    if (n >= 0 && n <= 3) alerts.push({ cls: r.type === 'ingreso' ? 'good' : 'warn', ico: '📅', html: `<b>${esc(r.name)}</b>: ${r.type === 'ingreso' ? 'cobrarás' : 'pagarás'} ${money(r.amount)} ${relDays(n)}` });
+  }
+  const owed = debtTotals();
+  if (owed.meDeben > 0) alerts.push({ cls: 'good', ico: '🤝', html: `Te deben <b>${money(owed.meDeben)}</b> en total <button class="link" data-goto="deudas">Ver deudas</button>` });
   if (st.isCur && budget > 0) {
     if (st.spent > budget) alerts.push({ cls: 'crit', ico: '⚠️', html: `Has superado tu presupuesto mensual en <b>${money(st.spent - budget)}</b>` });
     else if (st.projection > budget) alerts.push({ cls: 'warn', ico: '📈', html: `A este ritmo terminarás el mes en ${moneyR(st.projection)}, por encima de tu presupuesto (${moneyR(budget)})` });
@@ -296,17 +372,28 @@ function renderResumen() {
 
   // Categorías
   const byCat = {};
-  st.g.forEach(x => byCat[x.cat] = (byCat[x.cat] || 0) + x.amount);
+  st.g.forEach(x => byCat[x.cat] = (byCat[x.cat] || 0) + mine(x));
   const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const maxCat = Math.max(...cats.map(c => Math.max(c[1], S.budgets.cats[c[0]] || 0)), 1);
 
-  // Próximos cobros
-  const upcoming = S.subs.filter(s => s.active).sort((a, b) => a.next.localeCompare(b.next)).slice(0, 5);
+  // Próximos cobros (suscripciones + gastos fijos)
+  const upcoming = [
+    ...S.subs.filter(s => s.active).map(s => ({ ...s, kind: 'sub' })),
+    ...S.recs.filter(r => r.active && r.type === 'gasto' && r.next > t).map(r => ({ ...r, kind: 'rec' })),
+  ].sort((a, b) => a.next.localeCompare(b.next)).slice(0, 6);
+  const pend = pendingRecs();
   const recent = [...S.movs].sort((a, b) => b.date.localeCompare(a.date) || (b.ts || 0) - (a.ts || 0)).slice(0, 6);
 
   const topCat = cats[0];
   const app = $('#app');
   app.innerHTML = `
+    ${pend.length ? `<section class="card pending"><div class="card-head"><h2>✍️ Confirma estos importes</h2><span class="muted" style="font-size:.82rem">Movimientos fijos de importe variable</span></div>
+      ${pend.map(r => `<div class="pend-row"><span class="ic">${cat(r.cat).icon}</span>
+        <div style="min-width:0"><b>${esc(r.name)}</b><div class="muted" style="font-size:.8rem">${dayShort(r.next)} · ${r.type === 'ingreso' ? 'ingreso' : 'gasto'}${r.last ? ` · la última vez ${money(r.last)}` : ''}</div></div>
+        <input class="field num" inputmode="decimal" id="recamt-${r.id}" value="${fmtInput(r.last || r.amount)}" aria-label="Importe de ${esc(r.name)}">
+        <button class="btn small primary" data-rec-confirm="${r.id}">Anotar</button>
+        <button class="btn small ghost" data-rec-skip="${r.id}" title="Este periodo no hubo cargo">Saltar</button></div>`).join('')}
+    </section>` : ''}
     ${alerts.length ? `<div class="alerts">${alerts.map(a => `<div class="alert ${a.cls}"><span>${a.ico}</span><span>${a.html}</span></div>`).join('')}</div>` : ''}
     <div class="kpis">
       <div class="kpi hero"><div class="label">Gastado en ${esc(monthName(mk).split(' ')[0].toLowerCase())}</div><div class="value num">${money(st.spent)}</div><div class="sub">${cmp || (budget ? `Presupuesto: ${moneyR(budget)}` : `${st.g.length} gastos`)}</div></div>
@@ -323,11 +410,11 @@ function renderResumen() {
         <details><summary>Ver como tabla</summary><div id="dailyTable"></div></details>
       </section>
       <section class="card">
-        <div class="card-head"><h2>Próximos cobros</h2><button class="link" data-goto="suscripciones">Ver todas</button></div>
+        <div class="card-head"><h2>Próximos pagos</h2><button class="link" data-goto="fijos">Ver fijos</button></div>
         ${upcoming.length ? `<div class="list">${upcoming.map(s => {
           const n = daysBetween(t, s.next);
-          return `<div class="item" data-edit-sub="${s.id}"><div class="ic">${cat(s.cat).icon}</div><div><div class="t">${esc(s.name)}</div><div class="s"><span class="when ${n <= 3 ? 'soon' : ''}">${relDays(n)}</span> · ${dayShort(s.next)}</div></div><div class="a">${money(s.amount)}</div></div>`;
-        }).join('')}</div>` : `<div class="empty"><div class="big">🔁</div>Sin suscripciones todavía.<br><button class="btn small" style="margin-top:10px" data-new-sub>Añadir suscripción</button></div>`}
+          return `<div class="item" data-edit-${s.kind}="${s.id}"><div class="ic">${cat(s.cat).icon}</div><div><div class="t">${esc(s.name)}</div><div class="s"><span class="when ${n <= 3 ? 'soon' : ''}">${relDays(n)}</span> · ${dayShort(s.next)}</div></div><div class="a">${s.kind === 'rec' && s.variable ? '~' : ''}${money(s.kind === 'rec' && s.variable ? (s.last || s.amount) : s.amount)}</div></div>`;
+        }).join('')}</div>` : `<div class="empty"><div class="big">📅</div>Sin pagos fijos ni suscripciones todavía.<br><button class="btn small" style="margin-top:10px" data-new-rec>Añadir gasto fijo</button> <button class="btn small" style="margin-top:10px" data-new-sub>Añadir suscripción</button></div>`}
       </section>
     </div>
 
@@ -376,10 +463,90 @@ function emptyBox(ico, html) { return `<div class="empty"><div class="big">${ico
 
 function movItem(x) {
   const c = cat(x.cat);
-  const sub = [x.note ? esc(c.name) : '', esc(x.method || ''), dayShort(x.date)].filter(Boolean).join(' · ');
+  const shared = x.share != null && x.people?.length;
+  const sub = [x.note ? esc(c.name) : '', esc(x.method || ''), dayShort(x.date), shared ? `pagaste ${money(x.amount)} · con ${esc(x.people.join(', '))}` : ''].filter(Boolean).join(' · ');
   return `<div class="item" data-edit-mov="${x.id}"><div class="ic">${c.icon}</div>
-    <div style="min-width:0"><div class="t">${esc(x.note || c.name)}${x.subId ? '<span class="badge blue">suscripción</span>' : ''}</div><div class="s">${sub}</div></div>
-    <div class="a ${x.type === 'ingreso' ? 'pos' : ''}">${x.type === 'ingreso' ? '+' : '−'}${money(x.amount)}</div></div>`;
+    <div style="min-width:0"><div class="t">${esc(x.note || c.name)}${x.subId ? '<span class="badge blue">suscripción</span>' : ''}${x.recId ? '<span class="badge blue">fijo</span>' : ''}${shared ? '<span class="badge warn">compartido</span>' : ''}</div><div class="s">${sub}</div></div>
+    <div class="a ${x.type === 'ingreso' ? 'pos' : ''}">${x.type === 'ingreso' ? '+' : '−'}${money(mine(x))}</div></div>`;
+}
+
+/* ---------- Fijos (gastos e ingresos recurrentes) ---------- */
+function renderRecs() {
+  const t = today();
+  const recs = [...S.recs].sort((a, b) => (b.active - a.active) || a.next.localeCompare(b.next));
+  const act = recs.filter(r => r.active);
+  const est = r => r.variable ? (r.last || r.amount) : r.amount;
+  const mEq = r => monthlyEq({ ...r, amount: est(r) });
+  const gasF = act.filter(r => r.type === 'gasto').reduce((a, r) => a + mEq(r), 0);
+  const ingF = act.filter(r => r.type === 'ingreso').reduce((a, r) => a + mEq(r), 0);
+  const subsM = S.subs.filter(s => s.active).reduce((a, s) => a + monthlyEq(s), 0);
+  const margin = ingF - gasF - subsM;
+  const card = r => {
+    const n = daysBetween(t, r.next);
+    return `<div class="subcard ${r.active ? '' : 'paused'}">
+      <div class="top"><div><div class="nm">${cat(r.cat).icon} ${esc(r.name)}</div>
+        <div style="margin-top:4px"><span class="badge ${r.type === 'ingreso' ? 'blue' : ''}">${r.type === 'ingreso' ? 'Ingreso' : 'Gasto'}</span>${r.variable ? '<span class="badge warn">importe variable</span>' : '<span class="badge blue">auto</span>'}${!r.active ? '<span class="badge">Pausado</span>' : ''}</div></div>
+        <div class="price ${r.type === 'ingreso' ? 'pos' : ''}">${r.variable ? '~' : ''}${money(est(r))}<div class="muted" style="font-size:.75rem;font-weight:500">${CYCLES[r.cycle].toLowerCase()}</div></div></div>
+      <div class="meta">
+        ${r.active ? `<span>Próximo: <span class="when ${n <= 3 && r.type === 'gasto' ? 'soon' : ''}">${n < 0 ? 'pendiente de confirmar' : relDays(n)}</span> (${dayShort(r.next)})</span>` : ''}
+        <span>${r.variable ? 'Te pediré el importe cada vez' : 'Se anota solo cuando llega la fecha'}</span>
+      </div>
+      <div class="btns"><button class="btn small" data-edit-rec="${r.id}">Editar</button><button class="btn small" data-toggle-rec="${r.id}">${r.active ? 'Pausar' : 'Reactivar'}</button></div>
+    </div>`;
+  };
+  $('#app').innerHTML = `
+    <div class="kpis">
+      <div class="kpi"><div class="label">Ingresos fijos</div><div class="value num pos">${money(ingF)}</div><div class="sub">al mes</div></div>
+      <div class="kpi"><div class="label">Gastos fijos</div><div class="value num">${money(gasF)}</div><div class="sub">al mes (sin suscripciones)</div></div>
+      <div class="kpi"><div class="label">Suscripciones</div><div class="value num">${money(subsM)}</div><div class="sub">al mes</div></div>
+      <div class="kpi hero"><div class="label">Te queda para el día a día</div><div class="value num">${money(margin)}</div><div class="sub">ingresos fijos − gastos fijos − suscripciones</div></div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <div><h2>Gastos e ingresos fijos</h2><div class="muted" style="font-size:.85rem">Alquiler, nómina, luz, seguros, cuotas… se repiten solos.</div></div>
+      <button class="btn primary" data-new-rec>+ Nuevo fijo</button>
+    </div>
+    ${recs.length ? `<div class="subs">${recs.map(card).join('')}</div>` : `<section class="card">${emptyBox('📅', 'Añade lo que pagas o cobras cada mes (alquiler, nómina, luz, seguro del coche…). Si el importe cambia, como la luz, márcalo como variable y te preguntaré cuánto ha sido cada vez.<br><br><button class="btn small" data-new-rec>+ Añadir el primero</button>')}</section>`}`;
+}
+
+/* ---------- Deudas y gastos compartidos ---------- */
+function debtTotals() {
+  let meDeben = 0, debo = 0;
+  for (const d of S.debts) if (!d.settled) d.dir === 'debo' ? debo += d.amount : meDeben += d.amount;
+  return { meDeben, debo };
+}
+function renderDebts() {
+  const open = S.debts.filter(d => !d.settled);
+  const people = {};
+  for (const d of open) {
+    const p = people[d.person.toLowerCase()] ||= { name: d.person, net: 0, items: [] };
+    p.net += d.dir === 'debo' ? -d.amount : d.amount;
+    p.items.push(d);
+  }
+  const list = Object.values(people).sort((a, b) => Math.abs(b.net) - Math.abs(a.net));
+  const tot = debtTotals();
+  const settled = S.debts.filter(d => d.settled).sort((a, b) => (b.settledAt || '').localeCompare(a.settledAt || '')).slice(0, 20);
+  $('#app').innerHTML = `
+    <div class="kpis">
+      <div class="kpi"><div class="label">Te deben</div><div class="value num pos">${money(tot.meDeben)}</div><div class="sub">${list.filter(p => p.net > 0).length} personas</div></div>
+      <div class="kpi"><div class="label">Debes</div><div class="value num">${money(tot.debo)}</div><div class="sub">${list.filter(p => p.net < 0).length} personas</div></div>
+      <div class="kpi hero"><div class="label">Balance</div><div class="value num">${tot.meDeben - tot.debo >= 0 ? '+' : ''}${money(tot.meDeben - tot.debo)}</div><div class="sub">${tot.meDeben - tot.debo >= 0 ? 'a tu favor' : 'en tu contra'}</div></div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <div><h2>Cuentas pendientes</h2><div class="muted" style="font-size:.85rem">Al añadir un gasto marca «Gasto compartido» y aquí se apunta lo que te deben.</div></div>
+      <button class="btn primary" data-new-debt>+ Añadir deuda</button>
+    </div>
+    ${list.length ? `<div class="grid g2">${list.map(p => `
+      <section class="card">
+        <div class="card-head"><h3>👤 ${esc(p.name)}</h3><span class="num ${p.net >= 0 ? 'pos' : 'neg'}" style="font-weight:650">${p.net >= 0 ? `te debe ${money(p.net)}` : `le debes ${money(-p.net)}`}</span></div>
+        <div class="list">${p.items.sort((a, b) => b.date.localeCompare(a.date)).map(d => `
+          <div class="item" data-edit-debt="${d.id}"><div class="ic">${d.dir === 'debo' ? '↗️' : '↙️'}</div>
+            <div style="min-width:0"><div class="t">${esc(d.note || (d.dir === 'debo' ? 'Me prestó / pagó por mí' : 'Pagué yo'))}</div><div class="s">${dayShort(d.date)}${d.movId ? ' · gasto compartido' : ''}</div></div>
+            <div class="a ${d.dir === 'debo' ? 'neg' : 'pos'}">${d.dir === 'debo' ? '−' : '+'}${money(d.amount)}</div></div>`).join('')}</div>
+        <div style="display:flex;justify-content:flex-end;margin-top:10px"><button class="btn small primary" data-settle="${esc(p.name)}">✔ Saldar cuentas con ${esc(p.name)}</button></div>
+      </section>`).join('')}</div>` : `<section class="card">${emptyBox('🤝', 'No tienes cuentas pendientes con nadie.')}</section>`}
+    ${settled.length ? `<section class="card"><details><summary>Historial de saldadas (${settled.length})</summary>
+      <table class="data" style="margin-top:8px"><tr><th>Fecha</th><th>Persona</th><th>Concepto</th><th class="r">Importe</th></tr>
+      ${settled.map(d => `<tr><td>${dayShort(d.date)}</td><td>${esc(d.person)}</td><td>${esc(d.note || '')}</td><td class="r">${d.dir === 'debo' ? '−' : '+'}${money(d.amount)}</td></tr>`).join('')}</table></details></section>` : ''}`;
 }
 
 /* ---------- Movimientos ---------- */
@@ -499,7 +666,7 @@ function renderBudgets() {
     </div>`;
   };
   const byCat = {};
-  st.g.forEach(x => byCat[x.cat] = (byCat[x.cat] || 0) + x.amount);
+  st.g.forEach(x => byCat[x.cat] = (byCat[x.cat] || 0) + mine(x));
   $('#app').innerHTML = `
     <section class="card">
       <div class="card-head"><h2>Presupuesto de ${esc(monthName(UI.month))}</h2><span class="muted" style="font-size:.82rem">Los límites se aplican a todos los meses</span></div>
@@ -557,6 +724,7 @@ function renderGoals() {
 function renderSettings() {
   const curr = ['EUR', 'USD', 'GBP', 'MXN', 'ARS', 'COP', 'CLP', 'PEN', 'CHF'];
   $('#app').innerHTML = `
+    ${syncSection()}
     ${installSection()}
     <section class="card settings">
       <h2>Preferencias</h2>
@@ -579,7 +747,7 @@ function renderSettings() {
     </section>
     <section class="card settings">
       <h2>Tus datos</h2>
-      <p class="muted" style="margin:0;font-size:.88rem">Todo se guarda solo en este navegador. Descarga una copia de seguridad de vez en cuando, o úsala para pasar tus datos a otro dispositivo.</p>
+      <p class="muted" style="margin:0;font-size:.88rem">${Sync.cfg.connected ? 'Tus datos se guardan en este dispositivo y se sincronizan con Google Drive.' : 'Todo se guarda solo en este navegador. Activa la sincronización con Google Drive o descarga una copia de seguridad de vez en cuando.'}</p>
       <div class="filters">
         <button class="btn" id="backup">💾 Descargar copia (JSON)</button>
         <button class="btn" id="restore">📂 Restaurar copia</button>
@@ -590,11 +758,12 @@ function renderSettings() {
         <button class="btn" data-demo>🧪 Cargar datos de ejemplo</button>
         <button class="btn danger" id="wipe">🗑 Borrar todos los datos</button>
       </div>
-      <p class="muted" style="margin:0;font-size:.8rem">${S.movs.length} movimientos · ${S.subs.length} suscripciones · ${S.goals.length} metas</p>
+      <p class="muted" style="margin:0;font-size:.8rem">${S.movs.length} movimientos · ${S.recs.length} fijos · ${S.subs.length} suscripciones · ${S.goals.length} metas · ${S.debts.length} deudas</p>
     </section>
     <section class="card"><h2>⌨️ Atajos</h2><p class="ink2" style="margin:8px 0 0;font-size:.9rem"><b>N</b> nuevo gasto · <b>I</b> nuevo ingreso · <b>←/→</b> cambiar de mes</p></section>`;
 
   $('[data-install]')?.addEventListener('click', installApp);
+  bindSyncSection();
   $('#setCurr').onchange =e => { S.settings.currency = e.target.value; fmtCache = null; save(); toast('Moneda actualizada'); };
   $('#setTheme').onchange = e => { S.settings.theme = e.target.value; save(); applyTheme(); };
   $('#catForm').onsubmit = e => {
@@ -606,15 +775,14 @@ function renderSettings() {
   };
   $$('[data-del-cat]').forEach(b => b.onclick = () => {
     const id = b.dataset.delCat, c = cat(id);
-    const used = S.movs.filter(m => m.cat === id).length + S.subs.filter(s => s.cat === id).length;
     const fallback = c.type === 'gasto' ? 'otros' : 'otrosing';
     if (id === fallback) return toast('Esta categoría no se puede eliminar');
-    if (!confirm(used ? `“${c.name}” tiene ${used} registros. Se moverán a “${cat(fallback).name}”. ¿Eliminar?` : `¿Eliminar “${c.name}”?`)) return;
-    S.movs.forEach(m => { if (m.cat === id) m.cat = fallback; });
-    S.subs.forEach(s => { if (s.cat === id) s.cat = fallback; });
-    delete S.budgets.cats[id];
-    S.cats = S.cats.filter(x => x.id !== id);
-    save(); renderSettings();
+    const used = [...S.movs, ...S.subs, ...S.recs].filter(x => x.cat === id).length;
+    undoable(used ? `Categoría “${c.name}” eliminada (${used} registros pasan a “${cat(fallback).name}”)` : `Categoría “${c.name}” eliminada`, () => {
+      [...S.movs, ...S.subs, ...S.recs].forEach(x => { if (x.cat === id) x.cat = fallback; });
+      delete S.budgets.cats[id];
+      S.cats = S.cats.filter(x => x.id !== id);
+    });
   });
   $('#backup').onclick = () => download(`contabilizar-copia-${today()}.json`, JSON.stringify(S, null, 2), 'application/json');
   $('#restore').onclick = () => $('#restoreFile').click();
@@ -623,14 +791,15 @@ function renderSettings() {
     try {
       const d = JSON.parse(await f.text());
       if (!Array.isArray(d.movs)) throw new Error('Formato no válido');
-      if (!confirm('Esto reemplazará tus datos actuales por los de la copia. ¿Continuar?')) return;
-      localStorage.setItem(KEY, JSON.stringify(d)); S = load(); fmtCache = null; applyTheme(); render(); toast('Copia restaurada ✔');
+      if (!confirm('Esto reemplazará tus datos actuales por los de la copia' + (Sync.cfg.connected ? ' (también en Google Drive)' : '') + '. ¿Continuar?')) return;
+      const restored = normalize(d);
+      undoable('Copia restaurada ✔', () => { S = restored; fmtCache = null; applyTheme(); });
     } catch (err) { alert('No se pudo leer el archivo: ' + err.message); }
   };
   $('#csvAll').onclick = () => exportCSV([...S.movs].sort((a, b) => a.date.localeCompare(b.date)), `movimientos-todos-${today()}.csv`);
   $('#wipe').onclick = () => {
-    if (!confirm('¿Borrar TODOS los datos? Esta acción no se puede deshacer (descarga antes una copia si la quieres).')) return;
-    S = defaultState(); save(); fmtCache = null; applyTheme(); render(); toast('Datos borrados');
+    if (!confirm('¿Borrar TODOS los datos' + (Sync.cfg.connected ? ' de este dispositivo y de Google Drive' : '') + '? Tendrás unos segundos para deshacerlo; después no se podrá recuperar (descarga antes una copia si la quieres).')) return;
+    undoable('Datos borrados', () => { const keep = { deleted: S.deleted, stamps: S.stamps }; S = { ...defaultState(), ...keep }; fmtCache = null; applyTheme(); });
   };
 }
 
@@ -643,8 +812,9 @@ function download(name, content, type) {
 }
 function exportCSV(list, name) {
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const rows = [['Fecha', 'Tipo', 'Categoría', 'Nota', 'Método', 'Importe'].join(';')];
-  list.forEach(x => rows.push([x.date, x.type, q(cat(x.cat).name), q(x.note), q(x.method), (x.type === 'gasto' ? -x.amount : x.amount).toFixed(2).replace('.', ',')].join(';')));
+  const n = v => v.toFixed(2).replace('.', ',');
+  const rows = [['Fecha', 'Tipo', 'Categoría', 'Nota', 'Método', 'Importe (tu parte)', 'Pagado total', 'Compartido con'].join(';')];
+  list.forEach(x => rows.push([x.date, x.type, q(cat(x.cat).name), q(x.note), q(x.method), n(x.type === 'gasto' ? -mine(x) : mine(x)), n(x.type === 'gasto' ? -x.amount : x.amount), q((x.people || []).join(', '))].join(';')));
   download(name, '﻿' + rows.join('\r\n'), 'text/csv;charset=utf-8');
 }
 
@@ -661,6 +831,8 @@ function fillCatSelect(sel, type, value) {
 function setMovType(type, keepCat) {
   movType = type;
   $$('#movType button').forEach(b => b.classList.toggle('active', b.dataset.type === type));
+  $('#sharedWrap').hidden = type !== 'gasto';
+  if (type !== 'gasto') { movForm.shared.checked = false; $('#sharedBox').hidden = true; }
   const sel = movForm.cat;
   fillCatSelect(sel, type, keepCat);
   // chips con las categorías más usadas
@@ -696,26 +868,75 @@ function openMov(id, type = 'gasto') {
   movForm.date.value = m ? m.date : (UI.month === mkOf(t) ? t : `${UI.month}-01`);
   movForm.method.value = m?.method || localStorage.getItem(KEY + '.lastMethod') || 'Tarjeta';
   movForm.note.value = m?.note || '';
+  // gasto compartido
+  const isShared = !!(m && m.share != null && m.people?.length);
+  movForm.shared.checked = isShared;
+  $('#sharedBox').hidden = !isShared;
+  movForm.people.value = isShared ? m.people.join(', ') : '';
+  movForm.share.value = isShared ? fmtInput(m.share) : '';
+  shareTouched = isShared;
+  updateShareHint();
+  $('#peopleList').innerHTML = knownPeople().map(p => `<option value="${esc(p)}">`).join('');
   $('#movDelete').hidden = !m;
   movDlg.showModal();
   movForm.amount.focus();
 }
+/* ---- Gasto compartido ---- */
+let shareTouched = false;
+const knownPeople = () => [...new Set(S.debts.map(d => d.person.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+const parsePeople = s => [...new Set(String(s || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean))];
+function updateShareHint() {
+  if (!movForm.shared.checked) return;
+  const amount = parseAmount(movForm.amount.value), people = parsePeople(movForm.people.value);
+  if (!shareTouched && amount > 0 && people.length) movForm.share.value = fmtInput(Math.round(amount / (people.length + 1) * 100) / 100);
+  const share = parseAmount(movForm.share.value);
+  const each = people.length && amount > 0 && share >= 0 ? (amount - share) / people.length : 0;
+  $('#shareHint').textContent = people.length && amount > 0
+    ? (share > amount ? 'Tu parte no puede ser mayor que el total' : `${people.length === 1 ? people[0] + ' te debe' : 'Cada uno te debe'} ${money(each)}`)
+    : 'Escribe con quién lo compartes (separado por comas)';
+}
+movForm.shared.addEventListener('change', () => { $('#sharedBox').hidden = !movForm.shared.checked; if (movForm.shared.checked) { movForm.people.focus(); updateShareHint(); } });
+movForm.amount.addEventListener('input', updateShareHint);
+movForm.people.addEventListener('input', updateShareHint);
+movForm.share.addEventListener('input', () => { shareTouched = movForm.share.value.trim() !== ''; updateShareHint(); });
+
 movForm.addEventListener('submit', e => {
   e.preventDefault();
   const amount = parseAmount(movForm.amount.value);
   if (!(amount > 0)) { movForm.amount.setCustomValidity('Introduce un importe mayor que 0'); movForm.amount.reportValidity(); return; }
   const data = { type: movType, amount, date: movForm.date.value, cat: movForm.cat.value, note: movForm.note.value.trim(), method: movForm.method.value };
-  if (editingMov) Object.assign(editingMov, data);
-  else S.movs.push({ id: uid(), ts: Date.now(), ...data });
+  let people = [], share = null;
+  if (movType === 'gasto' && movForm.shared.checked) {
+    people = parsePeople(movForm.people.value);
+    share = parseAmount(movForm.share.value);
+    if (!people.length) { movForm.people.setCustomValidity('Indica con quién lo compartes'); movForm.people.reportValidity(); return; }
+    if (!(share >= 0 && share <= amount)) { movForm.share.setCustomValidity('Tu parte debe estar entre 0 y el total'); movForm.share.reportValidity(); return; }
+  }
+  const wasEditing = !!editingMov;
+  const mov = editingMov || { id: uid(), ts: Date.now() };
+  Object.assign(mov, data);
+  if (people.length) { mov.people = people; mov.share = share; } else { delete mov.people; delete mov.share; }
+  if (!wasEditing) S.movs.push(mov);
+  // regenera las deudas pendientes de este gasto (las ya saldadas se respetan)
+  S.debts = S.debts.filter(d => !(d.movId === mov.id && !d.settled));
+  if (people.length && amount > share) {
+    const each = Math.round((amount - share) / people.length * 100) / 100;
+    for (const p of people) S.debts.push({ id: uid(), person: p, amount: each, dir: 'meDeben', note: data.note || cat(data.cat).name, date: data.date, movId: mov.id, settled: false });
+  }
   localStorage.setItem(KEY + '.lastMethod', data.method);
   save(); movDlg.close(); render();
-  toast(editingMov ? 'Movimiento actualizado' : `${data.type === 'gasto' ? 'Gasto' : 'Ingreso'} de ${money(amount)} guardado ✔`);
+  toast(wasEditing ? 'Movimiento actualizado' : `${data.type === 'gasto' ? 'Gasto' : 'Ingreso'} de ${money(mine(mov))} guardado ✔${people.length ? ' · deudas anotadas' : ''}`);
 });
 movForm.amount.addEventListener('input', () => movForm.amount.setCustomValidity(''));
+movForm.people.addEventListener('input', () => movForm.people.setCustomValidity(''));
+movForm.share.addEventListener('input', () => movForm.share.setCustomValidity(''));
 $('#movDelete').onclick = () => {
-  if (!confirm('¿Eliminar este movimiento?')) return;
   const removed = editingMov;
-  S.movs = S.movs.filter(m => m !== removed); save(); movDlg.close(); render(); toast('Movimiento eliminado');
+  movDlg.close();
+  undoable('Movimiento eliminado', () => {
+    S.movs = S.movs.filter(m => m !== removed);
+    S.debts = S.debts.filter(d => !(d.movId === removed.id && !d.settled));
+  });
 };
 
 /* Suscripción */
@@ -755,9 +976,9 @@ subForm.addEventListener('submit', e => {
 });
 subForm.amount.addEventListener('input', () => subForm.amount.setCustomValidity(''));
 $('#subDelete').onclick = () => {
-  if (!confirm('¿Eliminar esta suscripción? Los gastos ya registrados se conservan.')) return;
   const removed = editingSub;
-  S.subs = S.subs.filter(s => s !== removed); save(); subDlg.close(); render(); toast('Suscripción eliminada');
+  subDlg.close();
+  undoable('Suscripción eliminada (sus gastos ya anotados se conservan)', () => { S.subs = S.subs.filter(s => s !== removed); });
 };
 
 /* Meta */
@@ -784,9 +1005,106 @@ goalForm.addEventListener('submit', e => {
 });
 goalForm.target.addEventListener('input', () => goalForm.target.setCustomValidity(''));
 $('#goalDelete').onclick = () => {
-  if (!confirm('¿Eliminar esta meta?')) return;
   const removed = editingGoal;
-  S.goals = S.goals.filter(g => g !== removed); save(); goalDlg.close(); render();
+  goalDlg.close();
+  undoable('Meta eliminada', () => { S.goals = S.goals.filter(g => g !== removed); });
+};
+
+/* Fijo (gasto o ingreso recurrente) */
+const recDlg = $('#recDialog'), recForm = $('#recForm');
+let editingRec = null, recType = 'gasto';
+function setRecType(type, keepCat) {
+  recType = type;
+  $$('#recType button').forEach(b => b.classList.toggle('active', b.dataset.type === type));
+  fillCatSelect(recForm.cat, type, keepCat || (type === 'gasto' ? 'casa' : 'nomina'));
+}
+$('#recType').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setRecType(b.dataset.type); });
+function openRec(id, preset) {
+  editingRec = id ? S.recs.find(r => r.id === id) : null;
+  const r = editingRec || preset || null;
+  $('#recTitle').textContent = editingRec ? 'Editar fijo' : 'Nuevo gasto o ingreso fijo';
+  setRecType(r?.type || 'gasto', r?.cat);
+  recForm.name.value = r?.name || '';
+  recForm.amount.value = r ? fmtInput(r.variable ? (r.last || r.amount) : r.amount) : '';
+  recForm.cycle.value = r?.cycle || 'mensual';
+  recForm.next.value = r?.next || today();
+  recForm.method.value = r?.method || 'Transferencia';
+  recForm.variable.checked = !!r?.variable;
+  recForm.active.checked = r ? r.active !== false : true;
+  $('#recDelete').hidden = !editingRec;
+  recDlg.showModal();
+  recForm.name.focus();
+}
+recForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const amount = parseAmount(recForm.amount.value);
+  if (!(amount > 0)) { recForm.amount.setCustomValidity('Introduce un importe mayor que 0 (aproximado si es variable)'); recForm.amount.reportValidity(); return; }
+  const data = {
+    type: recType, name: recForm.name.value.trim(), amount, cycle: recForm.cycle.value, next: recForm.next.value,
+    anchor: parse(recForm.next.value).getDate(), cat: recForm.cat.value, method: recForm.method.value,
+    variable: recForm.variable.checked, active: recForm.active.checked,
+  };
+  if (editingRec) Object.assign(editingRec, data); else S.recs.push({ id: uid(), ...data });
+  save(); recDlg.close(); processSubs(); render(); toast('Fijo guardado ✔');
+});
+recForm.amount.addEventListener('input', () => recForm.amount.setCustomValidity(''));
+$('#recDelete').onclick = () => {
+  const removed = editingRec;
+  recDlg.close();
+  undoable('Fijo eliminado (sus movimientos ya anotados se conservan)', () => { S.recs = S.recs.filter(r => r !== removed); });
+};
+
+/* Deuda manual */
+const debtDlg = $('#debtDialog'), debtForm = $('#debtForm');
+let editingDebt = null, debtDir = 'meDeben';
+function setDebtDir(dir) {
+  debtDir = dir;
+  $$('#debtDir button').forEach(b => b.classList.toggle('active', b.dataset.dir === dir));
+  $('#debtAsExpense').hidden = dir !== 'debo' || !!editingDebt;
+}
+$('#debtDir').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setDebtDir(b.dataset.dir); });
+function openDebt(id) {
+  editingDebt = id ? S.debts.find(d => d.id === id) : null;
+  const d = editingDebt;
+  $('#debtTitle').textContent = d ? 'Editar deuda' : 'Nueva deuda';
+  setDebtDir(d?.dir || 'meDeben');
+  debtForm.person.value = d?.person || '';
+  debtForm.amount.value = d ? fmtInput(d.amount) : '';
+  debtForm.note.value = d?.note || '';
+  debtForm.date.value = d?.date || today();
+  debtForm.asExpense.checked = false;
+  $('#debtCatWrap').hidden = true;
+  fillCatSelect(debtForm.cat, 'gasto', 'otros');
+  $('#debtPeople').innerHTML = knownPeople().map(p => `<option value="${esc(p)}">`).join('');
+  $('#debtDelete').hidden = !d;
+  $('#debtSettle').hidden = !d || d.settled;
+  debtDlg.showModal();
+  debtForm.person.focus();
+}
+debtForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const amount = parseAmount(debtForm.amount.value);
+  if (!(amount > 0)) { debtForm.amount.setCustomValidity('Introduce un importe mayor que 0'); debtForm.amount.reportValidity(); return; }
+  const data = { person: debtForm.person.value.trim(), amount, dir: debtDir, note: debtForm.note.value.trim(), date: debtForm.date.value };
+  if (editingDebt) Object.assign(editingDebt, data);
+  else {
+    S.debts.push({ id: uid(), settled: false, ...data });
+    if (debtDir === 'debo' && debtForm.asExpense.checked)
+      S.movs.push({ id: uid(), ts: Date.now(), type: 'gasto', amount, cat: debtForm.cat.value, date: data.date, note: data.note || `Pagó ${data.person}`, method: 'Otro' });
+  }
+  save(); debtDlg.close(); render(); toast('Deuda guardada ✔');
+});
+debtForm.amount.addEventListener('input', () => debtForm.amount.setCustomValidity(''));
+debtForm.asExpense.addEventListener('change', () => { $('#debtCatWrap').hidden = !debtForm.asExpense.checked; });
+$('#debtDelete').onclick = () => {
+  const removed = editingDebt;
+  debtDlg.close();
+  undoable('Deuda eliminada', () => { S.debts = S.debts.filter(d => d !== removed); });
+};
+$('#debtSettle').onclick = () => {
+  const d = editingDebt;
+  debtDlg.close();
+  undoable('Deuda saldada', () => { d.settled = true; d.settledAt = today(); });
 };
 
 $$('dialog [data-close]').forEach(b => b.onclick = () => b.closest('dialog').close());
@@ -805,11 +1123,34 @@ $('#addBtn').onclick = () => openMov();
 $('#fab').onclick = () => openMov();
 
 $('#app').addEventListener('click', e => {
-  const el = e.target.closest('[data-edit-mov],[data-edit-sub],[data-toggle-sub],[data-new-sub],[data-goto],[data-demo],[data-new-goal],[data-edit-goal],[data-goal-add]');
+  const el = e.target.closest('[data-edit-mov],[data-edit-sub],[data-toggle-sub],[data-new-sub],[data-goto],[data-demo],[data-new-goal],[data-edit-goal],[data-goal-add],[data-new-rec],[data-edit-rec],[data-toggle-rec],[data-rec-confirm],[data-rec-skip],[data-new-debt],[data-edit-debt],[data-settle]');
   if (!el) return;
   const d = el.dataset;
   if (d.editMov) openMov(d.editMov);
   else if (d.editSub) openSub(d.editSub);
+  else if ('newRec' in d) openRec();
+  else if (d.editRec) openRec(d.editRec);
+  else if (d.toggleRec) {
+    const r = S.recs.find(x => x.id === d.toggleRec); r.active = !r.active;
+    if (r.active) while (r.next < today()) r.next = addCycle(r.next, r.cycle, r.anchor);
+    save(); render(); toast(r.active ? 'Fijo reactivado' : 'Fijo pausado');
+  }
+  else if (d.recConfirm) {
+    const r = S.recs.find(x => x.id === d.recConfirm), inp = $('#recamt-' + r.id);
+    const v = parseAmount(inp.value);
+    if (!(v > 0)) { inp.focus(); return toast('Escribe el importe'); }
+    undoable(`${r.name}: ${money(v)} anotado ✔`, () => confirmRec(r, v));
+  }
+  else if (d.recSkip) {
+    const r = S.recs.find(x => x.id === d.recSkip);
+    undoable(`${r.name}: periodo saltado`, () => { r.next = addCycle(r.next, r.cycle, r.anchor); });
+  }
+  else if ('newDebt' in d) openDebt();
+  else if (d.editDebt) openDebt(d.editDebt);
+  else if (d.settle) {
+    const name = d.settle.toLowerCase();
+    undoable(`Cuentas con ${d.settle} saldadas ✔`, () => S.debts.forEach(x => { if (!x.settled && x.person.toLowerCase() === name) { x.settled = true; x.settledAt = today(); } }));
+  }
   else if (d.toggleSub) {
     const s = S.subs.find(x => x.id === d.toggleSub); s.active = !s.active;
     if (s.active && s.next < today()) { // al reactivar, el próximo cobro pasa a ser futuro sin registrar los pasados
@@ -835,8 +1176,8 @@ document.addEventListener('keydown', e => {
   if ($('dialog[open]') || /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openMov(null, 'gasto'); }
   else if (e.key === 'i' || e.key === 'I') { e.preventDefault(); openMov(null, 'ingreso'); }
-  else if (e.key === 'ArrowLeft' && !['suscripciones', 'metas', 'ajustes'].includes(UI.view)) $('#prevMonth').click();
-  else if (e.key === 'ArrowRight' && !['suscripciones', 'metas', 'ajustes'].includes(UI.view)) $('#nextMonth').click();
+  else if (e.key === 'ArrowLeft' && !NO_MONTH.includes(UI.view)) $('#prevMonth').click();
+  else if (e.key === 'ArrowRight' && !NO_MONTH.includes(UI.view)) $('#nextMonth').click();
 });
 
 let rT;
@@ -874,10 +1215,225 @@ function loadDemo() {
     const next = nextDay(inDays);
     S.subs.push({ id: uid(), name, amount, cycle, next, anchor: parse(next).getDate(), cat: 'subs', method: 'Tarjeta', autoLog: true, active: true, trialEnd: trial ? nextDay(trial) : null, url: '', notes: '' });
   }
+  const firstNext = (() => { const d = new Date(t.getFullYear(), t.getMonth() + 1, 1); return iso(d); })();
+  const luzNext = (() => { const d = new Date(t.getFullYear(), t.getMonth() + (t.getDate() >= 10 ? 1 : 0), 10); return iso(d); })();
+  S.recs.push(
+    { id: uid(), type: 'ingreso', name: 'Nómina', amount: 1850, cycle: 'mensual', next: firstNext, anchor: 1, cat: 'nomina', method: 'Transferencia', variable: false, active: true },
+    { id: uid(), type: 'gasto', name: 'Alquiler', amount: 650, cycle: 'mensual', next: firstNext, anchor: 1, cat: 'casa', method: 'Transferencia', variable: false, active: true },
+    { id: uid(), type: 'gasto', name: 'Luz', amount: 65, last: 72.4, cycle: 'mensual', next: luzNext, anchor: 10, cat: 'fact', method: 'Domiciliación', variable: true, active: true },
+    { id: uid(), type: 'gasto', name: 'Agua', amount: 28, cycle: 'mensual', next: iso(t), anchor: t.getDate(), cat: 'fact', method: 'Domiciliación', variable: true, active: true },
+  );
+  const dinner = { id: uid(), ts: 1, type: 'gasto', amount: 84, share: 28, people: ['Ana', 'Luis'], cat: 'rest', date: iso(t), note: 'Cena de cumpleaños', method: 'Tarjeta' };
+  S.movs.push(dinner);
+  S.debts.push(
+    { id: uid(), person: 'Ana', amount: 28, dir: 'meDeben', note: dinner.note, date: dinner.date, movId: dinner.id, settled: false },
+    { id: uid(), person: 'Luis', amount: 28, dir: 'meDeben', note: dinner.note, date: dinner.date, movId: dinner.id, settled: false },
+    { id: uid(), person: 'Luis', amount: 15, dir: 'debo', note: 'Entradas del cine', date: nextDay(-3), settled: false },
+  );
   if (!S.budgets.total) S.budgets = { total: 1600, cats: { super: 300, rest: 150, ocio: 80 } };
   if (!S.goals.length) S.goals.push({ id: uid(), name: 'Vacaciones de verano', target: 1500, saved: 420, deadline: `${t.getFullYear() + 1}-07-01` }, { id: uid(), name: 'Fondo de emergencia', target: 5000, saved: 2300, deadline: null });
   save(); render(); toast('Datos de ejemplo cargados 🧪 (puedes borrarlos en Ajustes)');
 }
+
+/* ==========================================================
+   SINCRONIZACIÓN CON GOOGLE DRIVE
+   La app guarda un archivo "contabilizar-datos.json" en el Google Drive de la
+   cuenta que elijas. Cada dispositivo combina sus cambios con los de ese archivo.
+   ========================================================== */
+const SYNC_KEY = KEY + '.sync';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const DRIVE_FILE = 'contabilizar-datos.json';
+const Sync = { cfg: {}, token: null, exp: 0, busy: false, dirty: false, state: 'off', error: '', timer: null, gis: null };
+try { Sync.cfg = JSON.parse(localStorage.getItem(SYNC_KEY) || '{}'); } catch { Sync.cfg = {}; }
+try {
+  const tk = JSON.parse(sessionStorage.getItem(SYNC_KEY + '.tok') || 'null');
+  if (tk && tk.exp > Date.now() + 60000) { Sync.token = tk.token; Sync.exp = tk.exp; }
+} catch { /* sin token guardado */ }
+const clientId = () => (window.CONTABILIZAR_CONFIG?.googleClientId || localStorage.getItem(KEY + '.clientId') || '').trim();
+const saveSyncCfg = () => localStorage.setItem(SYNC_KEY, JSON.stringify(Sync.cfg));
+const hasToken = () => !!Sync.token && Sync.exp > Date.now() + 60000;
+
+function loadGIS() {
+  return Sync.gis ||= new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = res;
+    s.onerror = () => { Sync.gis = null; rej(new Error('No se pudo conectar con Google. ¿Tienes conexión?')); };
+    document.head.appendChild(s);
+  });
+}
+function getToken({ interactive = false, chooseAccount = false } = {}) {
+  if (!chooseAccount && hasToken()) return Promise.resolve(Sync.token);
+  if (!interactive) return Promise.reject(new Error('NEEDS_AUTH'));
+  if (!clientId()) return Promise.reject(new Error('Falta el ID de cliente de Google (ver Ajustes)'));
+  return loadGIS().then(() => new Promise((res, rej) => {
+    const tc = google.accounts.oauth2.initTokenClient({
+      client_id: clientId(), scope: DRIVE_SCOPE,
+      callback: r => {
+        if (r.error) return rej(new Error(r.error_description || r.error));
+        Sync.token = r.access_token; Sync.exp = Date.now() + (Number(r.expires_in) || 3600) * 1000;
+        sessionStorage.setItem(SYNC_KEY + '.tok', JSON.stringify({ token: Sync.token, exp: Sync.exp }));
+        res(Sync.token);
+      },
+      error_callback: err => rej(new Error(err?.type === 'popup_closed' ? 'Has cerrado la ventana de Google' : err?.type === 'popup_failed_to_open' ? 'El navegador bloqueó la ventana de Google' : (err?.message || 'No se pudo iniciar sesión'))),
+    });
+    tc.requestAccessToken(chooseAccount ? { prompt: 'select_account consent' } : { prompt: '', login_hint: Sync.cfg.email || undefined });
+  }));
+}
+async function gfetch(url, opts = {}) {
+  const r = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + Sync.token } });
+  if (r.status === 401) { Sync.token = null; sessionStorage.removeItem(SYNC_KEY + '.tok'); throw new Error('NEEDS_AUTH'); }
+  if (!r.ok) { const txt = await r.text().catch(() => ''); const err = new Error(`Google Drive respondió ${r.status}`); err.status = r.status; err.detail = txt; throw err; }
+  return r;
+}
+async function findDriveFile() {
+  if (Sync.cfg.fileId) {
+    try {
+      const f = await (await gfetch(`https://www.googleapis.com/drive/v3/files/${Sync.cfg.fileId}?fields=id,trashed`)).json();
+      if (!f.trashed) return f.id;
+    } catch (e) { if (e.message === 'NEEDS_AUTH') throw e; }
+  }
+  const q = encodeURIComponent(`name='${DRIVE_FILE}' and trashed=false`);
+  const j = await (await gfetch(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id)&spaces=drive`)).json();
+  return j.files?.[0]?.id || null;
+}
+async function uploadDrive(id, content) {
+  if (id) {
+    await gfetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: content });
+    return id;
+  }
+  const b = 'contabilizar' + Date.now();
+  const meta = { name: DRIVE_FILE, mimeType: 'application/json', description: 'Datos de la app Contabilizar. No lo edites a mano.' };
+  const body = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${content}\r\n--${b}--`;
+  const r = await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${b}` }, body });
+  return (await r.json()).id;
+}
+/* Combina dos estados: gana la versión más reciente de cada registro y se respetan los borrados */
+function mergeStates(a, b) {
+  b = normalize(b);
+  const out = { ...a, deleted: { ...b.deleted }, stamps: { ...a.stamps } };
+  for (const [k, v] of Object.entries(a.deleted)) out.deleted[k] = Math.max(v, out.deleted[k] || 0);
+  for (const c of COLLS) {
+    const m = new Map();
+    for (const r of b[c]) m.set(r.id, r);
+    for (const r of a[c]) { const o = m.get(r.id); if (!o || (r.u || 0) >= (o.u || 0)) m.set(r.id, r); }
+    out[c] = [...m.values()].filter(r => !((out.deleted[c + ':' + r.id] || -1) >= (r.u || 0)));
+  }
+  for (const s of SECTIONS) {
+    const ta = a.stamps[s] || 0, tb = b.stamps[s] || 0;
+    if (tb > ta) { out[s] = b[s]; out.stamps[s] = tb; }
+  }
+  return out;
+}
+function setSyncState(state, error = '') {
+  Sync.state = state; Sync.error = error;
+  const btn = $('#syncBtn');
+  btn.hidden = !Sync.cfg.connected;
+  const map = { ok: ['☁️ ✓', 'Sincronizado'], busy: ['☁️ …', 'Sincronizando…'], auth: ['☁️ Sincronizar', 'Pulsa para sincronizar con Google Drive'], error: ['☁️ ⚠', 'Error al sincronizar: ' + error], off: ['☁️', ''] };
+  const [txt, title] = map[state] || map.off;
+  btn.textContent = txt; btn.title = title;
+  btn.classList.toggle('attn', state === 'auth' || state === 'error');
+  const st = $('#syncStatus');
+  if (st) st.innerHTML = syncStatusText();
+}
+function syncStatusText() {
+  const last = Sync.cfg.lastSync ? new Date(Sync.cfg.lastSync).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : 'nunca';
+  if (Sync.state === 'busy') return 'Sincronizando…';
+  if (Sync.state === 'error') return `<span class="neg">⚠ ${esc(Sync.error)}</span> · última vez: ${last}`;
+  if (Sync.state === 'auth') return `Pulsa «Sincronizar ahora» para volver a conectar · última vez: ${last}`;
+  return `✔ Última sincronización: ${last}`;
+}
+function scheduleSync(delay = 3000) {
+  if (!Sync.cfg.connected) return;
+  Sync.dirty = true;
+  if (!hasToken()) { if (Sync.state !== 'busy') setSyncState('auth'); return; }
+  clearTimeout(Sync.timer);
+  Sync.timer = setTimeout(() => syncNow(), delay);
+}
+async function syncNow({ interactive = false } = {}) {
+  if (!Sync.cfg.connected || Sync.busy) return;
+  if (!navigator.onLine) { setSyncState('error', 'Sin conexión'); return; }
+  if ($('dialog[open]')) { clearTimeout(Sync.timer); Sync.timer = setTimeout(() => syncNow(), 4000); return; } // no tocar datos con un formulario abierto
+  Sync.busy = true; setSyncState('busy');
+  try {
+    await getToken({ interactive });
+    let id = await findDriveFile();
+    if (id) {
+      const remote = await (await gfetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`)).json();
+      if ($('dialog[open]')) throw new Error('RETRY');
+      const before = JSON.stringify(S);
+      S = mergeStates(S, remote);
+      lastSnap = snapshot(S);
+      persist();
+      if (JSON.stringify(S) !== before) { fmtCache = null; applyTheme(); processSubs(); if (!['ajustes'].includes(UI.view) || !document.activeElement?.matches('input,select')) render(); }
+    }
+    Sync.dirty = false;
+    id = await uploadDrive(id, JSON.stringify(S));
+    Sync.cfg.fileId = id; Sync.cfg.lastSync = Date.now(); saveSyncCfg();
+    setSyncState('ok');
+    if (interactive) toast('☁️ Sincronizado con Google Drive');
+  } catch (e) {
+    if (e.message === 'RETRY') { Sync.dirty = true; }
+    else if (e.message === 'NEEDS_AUTH') setSyncState('auth');
+    else { setSyncState('error', e.message); if (interactive) toast('⚠ ' + e.message); console.warn('Sync:', e, e.detail || ''); }
+  } finally {
+    Sync.busy = false;
+    if (Sync.state === 'busy') setSyncState('ok');
+    if (Sync.dirty && hasToken()) { clearTimeout(Sync.timer); Sync.timer = setTimeout(() => syncNow(), 3000); }
+  }
+}
+async function connectDrive() {
+  try {
+    await getToken({ interactive: true, chooseAccount: true });
+    const about = await (await gfetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)')).json();
+    Sync.cfg = { connected: true, email: about.user?.emailAddress || '', name: about.user?.displayName || '' };
+    saveSyncCfg();
+    await syncNow({ interactive: true });
+    render();
+  } catch (e) {
+    toast('⚠ ' + (e.message === 'NEEDS_AUTH' ? 'No se pudo iniciar sesión' : e.message));
+  }
+}
+function disconnectDrive() {
+  if (!confirm('¿Dejar de sincronizar este dispositivo? Tus datos se quedan aquí y en Google Drive.')) return;
+  try { if (Sync.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(Sync.token, () => {}); } catch { /* da igual */ }
+  Sync.cfg = {}; Sync.token = null; saveSyncCfg(); sessionStorage.removeItem(SYNC_KEY + '.tok');
+  setSyncState('off'); render(); toast('Sincronización desactivada en este dispositivo');
+}
+function syncSection() {
+  const origin = location.origin;
+  let body;
+  if (!clientId()) {
+    body = `<p class="ink2" style="margin:0">Guarda tus datos en <b>Google Drive</b> (en la cuenta que tú elijas) y tenlos iguales en el móvil y en el ordenador.</p>
+      <p class="muted" style="margin:0;font-size:.85rem">Para activarlo falta configurar un <b>ID de cliente de Google</b> (es gratis y se hace una sola vez). Los pasos están en el archivo <a href="https://github.com/sergiocag7/contabilizar/blob/main/SINCRONIZACION.md" target="_blank" rel="noopener">SINCRONIZACION.md</a>. Origen a autorizar: <code>${esc(origin)}</code></p>
+      <form id="clientIdForm" class="filters"><input name="cid" placeholder="xxxxxxxx.apps.googleusercontent.com" style="flex:1;min-width:220px" autocomplete="off"><button class="btn">Guardar ID</button></form>`;
+  } else if (!Sync.cfg.connected) {
+    body = `<p class="ink2" style="margin:0">Guarda tus datos en <b>Google Drive</b> y tenlos iguales en todos tus dispositivos. Podrás elegir <b>cualquier cuenta de Google</b>. Si esa cuenta ya tiene datos de Contabilizar, se combinarán con los de este dispositivo.</p>
+      <div><button class="btn primary" id="syncConnect">☁️ Conectar con Google Drive</button></div>
+      <p class="muted" style="margin:0;font-size:.8rem">La app solo puede ver el archivo que ella misma crea en tu Drive (<code>${DRIVE_FILE}</code>), nada más.</p>`;
+  } else {
+    body = `<div class="setting"><span>Conectado a <b>${esc(Sync.cfg.email || 'Google Drive')}</b></span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn primary small" id="syncNowBtn">↻ Sincronizar ahora</button><button class="btn small" id="syncOff">Desconectar</button></span></div>
+      <p class="muted" style="margin:0;font-size:.85rem" id="syncStatus">${syncStatusText()}</p>
+      <p class="muted" style="margin:0;font-size:.8rem">Se sincroniza sola al hacer cambios. Por seguridad, Google pide volver a confirmar la sesión cada cierto tiempo: si ves «☁️ Sincronizar» arriba, púlsalo.</p>`;
+  }
+  return `<section class="card settings" id="syncCard"><h2>☁️ Sincronización con Google Drive</h2>${body}</section>`;
+}
+function bindSyncSection() {
+  $('#clientIdForm')?.addEventListener('submit', e => {
+    e.preventDefault();
+    const v = e.target.cid.value.trim();
+    if (!/\.apps\.googleusercontent\.com$/.test(v)) return toast('Ese no parece un ID de cliente de Google');
+    localStorage.setItem(KEY + '.clientId', v); render(); toast('ID guardado. Ya puedes conectar tu Google Drive');
+  });
+  $('#syncConnect')?.addEventListener('click', connectDrive);
+  $('#syncNowBtn')?.addEventListener('click', () => syncNow({ interactive: true }));
+  $('#syncOff')?.addEventListener('click', disconnectDrive);
+  if (clientId() && !Sync.cfg.connected) loadGIS().catch(() => {}); // precarga para que no se bloquee la ventana
+}
+$('#syncBtn').onclick = () => syncNow({ interactive: true });
+addEventListener('online', () => scheduleSync(500));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Sync.cfg.connected && hasToken()) syncNow(); });
 
 /* ---------- App instalable (PWA) ---------- */
 const PWA = { prompt: null };
@@ -930,6 +1486,12 @@ processSubs();
   render();
   if (p.get('add') === 'gasto' || p.get('add') === 'ingreso') openMov(null, p.get('add'));
   if (p.has('add') || p.has('view')) history.replaceState(null, '', location.pathname);
+}
+// Sincronización: al abrir, si la sesión de Google sigue válida, sincroniza
+if (Sync.cfg.connected) {
+  setSyncState(hasToken() ? 'ok' : 'auth');
+  if (clientId()) loadGIS().catch(() => {});
+  if (hasToken()) syncNow();
 }
 // Pide al navegador que no borre los datos por falta de espacio
 navigator.storage?.persist?.().catch(() => {});

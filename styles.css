@@ -220,6 +220,17 @@ dialog::backdrop { background: rgba(0,0,0,.35); backdrop-filter: blur(2px); }
 
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px); background: var(--ink); color: var(--page); padding: 10px 16px; border-radius: 12px; opacity: 0; transition: .2s; pointer-events: none; z-index: 200; max-width: calc(100vw - 32px); }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+.toast.has-action { pointer-events: auto; display: flex; align-items: center; gap: 14px; }
+.toast button { border: 0; background: none; color: var(--accent-soft); font-weight: 700; cursor: pointer; padding: 4px 2px; text-transform: uppercase; font-size: .8rem; letter-spacing: .03em; }
+:root[data-theme="dark"] .toast button { color: var(--accent); }
+#syncBtn.attn { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+.pending { border-left: 4px solid var(--warning); }
+.pend-row { display: grid; grid-template-columns: 34px 1fr 110px auto auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.pend-row:last-child { border-bottom: 0; }
+.pend-row .ic { font-size: 1.2rem; text-align: center; }
+.pend-row input { text-align: right; width: 100%; }
+.shared-box { display: grid; gap: 10px; margin-top: 10px; padding: 12px; border-radius: 12px; background: var(--surface-2); }
+code { font-size: .82em; background: var(--surface-2); padding: 1px 5px; border-radius: 5px; word-break: break-all; }
 
 table.data { width: 100%; border-collapse: collapse; font-size: .85rem; }
 table.data th, table.data td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
@@ -231,7 +242,10 @@ details summary { cursor: pointer; color: var(--accent); font-size: .85rem; marg
   .topbar { padding: 8px 12px; }
   .brand span { display: none; }
   #addBtn { display: none; }
-  #installBtn { padding: 6px 10px; }
+  #installBtn, #syncBtn { padding: 6px 10px; }
+  .pend-row { grid-template-columns: 30px 1fr 96px; }
+  .pend-row .btn { grid-column: span 1; }
+  .pend-row .btn.primary { grid-column: 2; justify-self: end; }
   .fab { display: grid; place-items: center; position: fixed; right: 18px; bottom: max(22px, calc(env(safe-area-inset-bottom) + 12px)); width: 58px; height: 58px; border-radius: 50%; border: 0; background: var(--accent); color: #fff; font-size: 2rem; box-shadow: 0 6px 20px rgba(0,0,0,.25); cursor: pointer; z-index: 20; }
   main { padding: 12px; }
   .tabs { padding: 8px 12px 0; }

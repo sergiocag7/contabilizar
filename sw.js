@@ -1,10 +1,11 @@
 /* Service worker: guarda la app en caché para que funcione sin conexión.
    Sube el número de VERSION cada vez que cambies algún archivo de la app. */
-const VERSION = 'contabilizar-v1';
+const VERSION = 'contabilizar-v2';
 const FILES = [
   './',
   './index.html',
   './styles.css',
+  './config.js',
   './app.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
