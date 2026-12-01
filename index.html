@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Contabilizar · Mis gastos</title>
+  <meta name="theme-color" content="#2a78d6">
+  <meta name="description" content="Apunta tus gastos, controla tus suscripciones, presupuestos y metas de ahorro.">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Contabilizar">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">💶 <span>Contabilizar</span></div>
+    <div class="month-nav" id="monthNav">
+      <button class="icon-btn" id="prevMonth" aria-label="Mes anterior">‹</button>
+      <button class="month-label" id="monthLabel" title="Volver al mes actual"></button>
+      <button class="icon-btn" id="nextMonth" aria-label="Mes siguiente">›</button>
+    </div>
+    <button class="btn" id="installBtn" hidden>📲 Instalar</button>
+    <button class="btn primary" id="addBtn">+ Añadir gasto</button>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-view="resumen" class="active">📊 Resumen</button>
+    <button data-view="movimientos">🧾 Movimientos</button>
+    <button data-view="suscripciones">🔁 Suscripciones</button>
+    <button data-view="presupuestos">🎯 Presupuestos</button>
+    <button data-view="metas">🐷 Ahorro</button>
+    <button data-view="ajustes">⚙️ Ajustes</button>
+  </nav>
+
+  <main id="app"></main>
+
+  <button class="fab" id="fab" aria-label="Añadir gasto">+</button>
+  <div id="tip" class="tip" role="tooltip"></div>
+  <div id="toast" class="toast"></div>
+
+  <!-- Movimiento -->
+  <dialog id="movDialog">
+    <form method="dialog" id="movForm" class="form">
+      <h2 id="movTitle">Nuevo movimiento</h2>
+      <div class="seg" id="movType">
+        <button type="button" data-type="gasto" class="active">Gasto</button>
+        <button type="button" data-type="ingreso">Ingreso</button>
+      </div>
+      <label>Importe
+        <input name="amount" inputmode="decimal" autocomplete="off" placeholder="0,00" required class="big-input">
+      </label>
+      <div class="row2">
+        <label>Fecha <input type="date" name="date" required></label>
+        <label>Método
+          <select name="method">
+            <option>Tarjeta</option><option>Efectivo</option><option>Bizum</option><option>Transferencia</option><option>Otro</option>
+          </select>
+        </label>
+      </div>
+      <label>Categoría <select name="cat" required></select></label>
+      <div class="chips" id="catChips"></div>
+      <label>Nota <input name="note" placeholder="¿En qué?" maxlength="120" list="noteSuggestions"></label>
+      <datalist id="noteSuggestions"></datalist>
+      <div class="actions">
+        <button type="button" class="btn danger ghost" id="movDelete" hidden>Eliminar</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn ghost" data-close>Cancelar</button>
+        <button type="submit" class="btn primary">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Suscripción -->
+  <dialog id="subDialog">
+    <form method="dialog" id="subForm" class="form">
+      <h2 id="subTitle">Nueva suscripción</h2>
+      <label>Nombre <input name="name" required maxlength="60" placeholder="Ej. Plataforma de streaming"></label>
+      <div class="row2">
+        <label>Importe <input name="amount" inputmode="decimal" required placeholder="0,00"></label>
+        <label>Frecuencia
+          <select name="cycle">
+            <option value="semanal">Semanal</option>
+            <option value="mensual" selected>Mensual</option>
+            <option value="trimestral">Trimestral</option>
+            <option value="semestral">Semestral</option>
+            <option value="anual">Anual</option>
+          </select>
+        </label>
+      </div>
+      <div class="row2">
+        <label>Próximo cobro <input type="date" name="next" required></label>
+        <label>Categoría <select name="cat"></select></label>
+      </div>
+      <div class="row2">
+        <label>Método
+          <select name="method">
+            <option>Tarjeta</option><option>Domiciliación</option><option>PayPal</option><option>Otro</option>
+          </select>
+        </label>
+        <label>Fin del periodo de prueba <input type="date" name="trialEnd"></label>
+      </div>
+      <label>Web para gestionar / cancelar <input name="url" type="url" placeholder="https://…"></label>
+      <label>Notas <input name="notes" maxlength="200"></label>
+      <label class="check"><input type="checkbox" name="autoLog" checked> Registrar el cobro automáticamente como gasto cuando llegue la fecha</label>
+      <label class="check"><input type="checkbox" name="active" checked> Activa</label>
+      <p class="hint">Si la fecha de próximo cobro es hoy o ya pasó y el auto-registro está activo, se anotará el gasto al guardar.</p>
+      <div class="actions">
+        <button type="button" class="btn danger ghost" id="subDelete" hidden>Eliminar</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn ghost" data-close>Cancelar</button>
+        <button type="submit" class="btn primary">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Meta de ahorro -->
+  <dialog id="goalDialog">
+    <form method="dialog" id="goalForm" class="form">
+      <h2 id="goalTitle">Nueva meta de ahorro</h2>
+      <label>Nombre <input name="name" required maxlength="60" placeholder="Ej. Vacaciones"></label>
+      <div class="row2">
+        <label>Objetivo <input name="target" inputmode="decimal" required placeholder="0,00"></label>
+        <label>Ahorrado ya <input name="saved" inputmode="decimal" placeholder="0,00"></label>
+      </div>
+      <label>Fecha límite (opcional) <input type="date" name="deadline"></label>
+      <div class="actions">
+        <button type="button" class="btn danger ghost" id="goalDelete" hidden>Eliminar</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn ghost" data-close>Cancelar</button>
+        <button type="submit" class="btn primary">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
